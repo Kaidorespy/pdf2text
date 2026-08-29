@@ -11,6 +11,7 @@ import tkinter as tk
 from tkinter import filedialog
 import customtkinter as ctk
 import queue
+from collections import Counter
 
 try:
     import fitz  # PyMuPDF
@@ -57,13 +58,61 @@ def find_tesseract() -> Optional[str]:
     return None
 
 
-def extract_text_native(doc: fitz.Document) -> tuple[str, bool]:
+def _normalized_line(text: str) -> str:
+    """Normalize PDF line text for conservative repeated-watermark matching."""
+    return " ".join(text.split()).casefold()
+
+
+def extract_native_page(page: fitz.Page, remove_watermarks: bool = False) -> tuple[str, int]:
+    """Extract one page, optionally dropping a repeated diagonal text layer."""
+    if not remove_watermarks:
+        return page.get_text().strip(), 0
+
+    page_dict = page.get_text("dict")
+    angled_lines = []
+    for block in page_dict.get("blocks", []):
+        for line in block.get("lines", []):
+            direction = line.get("dir", (1, 0))
+            if abs(direction[1]) <= 0.05:
+                continue
+            text = "".join(span.get("text", "") for span in line.get("spans", []))
+            normalized = _normalized_line(text)
+            if normalized:
+                angled_lines.append(normalized)
+
+    repeats = Counter(angled_lines)
+    # Tiled text watermarks produce many angled lines and repeat each tile.
+    # Requiring both signals avoids stripping ordinary rotated labels or captions.
+    detected = len(angled_lines) >= 6 and any(count >= 3 for count in repeats.values())
+    if not detected:
+        return page.get_text().strip(), 0
+
+    kept_blocks = []
+    removed = 0
+    for block in page_dict.get("blocks", []):
+        if "lines" not in block:
+            continue
+        kept_lines = []
+        for line in block.get("lines", []):
+            direction = line.get("dir", (1, 0))
+            text = "".join(span.get("text", "") for span in line.get("spans", []))
+            if abs(direction[1]) > 0.05:
+                removed += 1
+            else:
+                kept_lines.append(text)
+        block_text = "\n".join(line.rstrip() for line in kept_lines).strip()
+        if block_text:
+            kept_blocks.append(block_text)
+    return "\n".join(kept_blocks).strip(), removed
+
+
+def extract_text_native(doc: fitz.Document, remove_watermarks: bool = False) -> tuple[str, bool]:
     """Try native text extraction. Returns (text, has_text)."""
     all_text = []
     has_any_text = False
 
     for page_num, page in enumerate(doc, 1):
-        text = page.get_text().strip()
+        text, _removed = extract_native_page(page, remove_watermarks)
         if text:
             has_any_text = True
             all_text.append(f"--- Page {page_num} ---\n{text}")
@@ -128,6 +177,7 @@ class PDF2TextApp(ctk.CTk):
         self.output_dir: Optional[Path] = None  # None = same as source
         self.tesseract_path = find_tesseract()
         self.drop_queue = queue.Queue()
+        self.remove_watermarks_var = ctk.BooleanVar(value=True)
 
         self.setup_ui()
         self.poll_drop_queue()
@@ -211,6 +261,19 @@ class PDF2TextApp(ctk.CTk):
             text_color=tess_color
         )
         tess_label.pack(side="bottom", pady=10)
+
+        self.watermark_option = ctk.CTkCheckBox(
+            content,
+            text="Automatically remove detected text watermarks",
+            variable=self.remove_watermarks_var,
+            onvalue=True,
+            offvalue=False,
+            fg_color=COLORS["accent"],
+            hover_color=COLORS["accent_hover"],
+            text_color=COLORS["text_dim"],
+            font=ctk.CTkFont(size=12),
+        )
+        self.watermark_option.pack(side="bottom", pady=(0, 4))
 
         # Bottom controls
         controls = ctk.CTkFrame(self, fg_color="transparent")
@@ -382,7 +445,7 @@ class PDF2TextApp(ctk.CTk):
 
                 try:
                     doc = fitz.open(str(pdf_path))
-                    text, has_text = extract_text_native(doc)
+                    text, has_text = extract_text_native(doc, self.remove_watermarks_var.get())
 
                     if not has_text and self.tesseract_path:
                         text = extract_text_ocr(doc, self.tesseract_path)
@@ -449,7 +512,7 @@ class PDF2TextApp(ctk.CTk):
                 ))
 
                 # Try native extraction first
-                text, has_text = extract_text_native(doc)
+                text, has_text = extract_text_native(doc, self.remove_watermarks_var.get())
 
                 if has_text:
                     self.after(0, lambda: self.status_label.configure(

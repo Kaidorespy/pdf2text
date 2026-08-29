@@ -10,6 +10,7 @@ Extract text from PDFs. Native extraction when possible, OCR fallback for scanne
 
 - **Smart extraction** - tries native text first (fast), falls back to OCR if needed
 - **OCR support** - handles scanned documents and "Print to PDF" files
+- **Watermark cleanup** - optionally detects and removes repeated diagonal text layers
 - **Output formats** - save as .txt or .md
 - **Progress tracking** - see which page is being processed
 
